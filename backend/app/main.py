@@ -115,43 +115,85 @@ def thresholds(db):
     row=db.get(ThresholdRow,1)
     if not row:row=ThresholdRow(id=1);db.add(row);db.commit();db.refresh(row)
     return row
+def alert_email_configured():
+    return all(value.strip() for value in (
+        settings.brevo_api_key, settings.brevo_sender_email, settings.alert_email_to,
+    ))
+
+
+def queue_alert_emails(db, device_id, created):
+    if not alert_email_configured():
+        for alert in created:
+            alert.email_last_error = 'Configure BREVO_API_KEY, BREVO_SENDER_EMAIL, and ALERT_EMAIL_TO.'
+        return []
+
+    now = datetime.now(timezone.utc)
+    # Claim a bounded batch of failed sends so concurrent uploads do not retry the same alerts.
+    retries = db.scalars(select(AlertRow).where(
+        AlertRow.device_id == device_id,
+        AlertRow.resolved_at.is_(None),
+        AlertRow.email_sent_at.is_(None),
+        AlertRow.email_last_error.is_not(None),
+        AlertRow.email_last_attempt_at <= now - timedelta(seconds=30),
+    ).order_by(AlertRow.email_last_attempt_at, AlertRow.id).limit(5).with_for_update(skip_locked=True)).all()
+    queued = [*created, *retries]
+    for alert in queued:
+        alert.email_last_attempt_at = now
+        alert.email_last_error = None
+    return queued
+
+
 def eval_alerts(db,r,ts):
-    t=thresholds(db);checks=[('ph',r.ph,t.ph_min,'below minimum','WARNING') if r.ph<t.ph_min else ('ph',r.ph,t.ph_max,'above maximum','WARNING') if r.ph>t.ph_max else None,('tds',r.tds,t.tds_max,'above maximum','WARNING') if r.tds>t.tds_max else None,('turbidity',r.turbidity,t.turbidity_max,'above maximum','CRITICAL') if r.turbidity>t.turbidity_max else None,('temperature',r.temperature,t.temperature_min,'below minimum','WARNING') if r.temperature<t.temperature_min else ('temperature',r.temperature,t.temperature_max,'above maximum','WARNING') if r.temperature>t.temperature_max else None]
+    t=thresholds(db)
+    checks={
+        'ph': (r.ph,t.ph_min,'below minimum','WARNING') if r.ph<t.ph_min else (r.ph,t.ph_max,'above maximum','WARNING') if r.ph>t.ph_max else None,
+        'tds': (r.tds,t.tds_max,'above maximum','WARNING') if r.tds>t.tds_max else None,
+        'turbidity': (r.turbidity,t.turbidity_max,'above maximum','CRITICAL') if r.turbidity>t.turbidity_max else None,
+        'temperature': (r.temperature,t.temperature_min,'below minimum','WARNING') if r.temperature<t.temperature_min else (r.temperature,t.temperature_max,'above maximum','WARNING') if r.temperature>t.temperature_max else None,
+    }
     created=[]
-    for item in checks:
-        if not item:continue
-        parameter,value,limit,direction,severity=item
-        recent=db.scalars(select(AlertRow).where(AlertRow.device_id==r.device_id,AlertRow.parameter==parameter,AlertRow.resolved_at.is_(None)).order_by(AlertRow.created_at.desc()).limit(1)).first()
-        if recent:continue
-        a=AlertRow(device_id=r.device_id,parameter=parameter,value=value,threshold=limit,severity=severity,message=f'{parameter.upper()} {direction}',created_at=ts);db.add(a);created.append(a)
-    assessment=model_assessment(r);email_alert=None
-    if assessment and assessment['prediction']=='Poor':
-        recent_model=db.scalars(select(AlertRow).where(AlertRow.device_id==r.device_id,AlertRow.parameter=='model',AlertRow.resolved_at.is_(None)).order_by(AlertRow.created_at.desc()).limit(1)).first()
-        if not recent_model:
-            recent_model=AlertRow(device_id=r.device_id,parameter='model',value=assessment['score'],threshold=50,severity='CRITICAL',message='Model predicts Poor water quality: treat as not drinkable pending laboratory confirmation.',created_at=ts);db.add(recent_model);created.append(recent_model)
-        else:recent_model.value=assessment['score']
-        email_api_configured=all((settings.brevo_api_key,settings.brevo_sender_email))
-        last_attempt=recent_model.email_last_attempt_at
-        retry_due=last_attempt is None or (ts-(last_attempt.replace(tzinfo=timezone.utc) if last_attempt.tzinfo is None else last_attempt))>=timedelta(seconds=30)
-        if email_api_configured and recent_model.email_sent_at is None and retry_due:
-            recent_model.email_last_attempt_at=ts;recent_model.email_last_error=None;email_alert=recent_model
+    for parameter,breach in checks.items():
+        if breach is None:
+            continue
+        value,limit,direction,severity=breach
+        alert=AlertRow(
+            device_id=r.device_id, parameter=parameter, value=value, threshold=limit,
+            severity=severity, message=f'{parameter.upper()} {direction}', created_at=ts,
+        )
+        db.add(alert)
+        created.append(alert)
+    assessment = model_assessment(r)
+    if assessment and assessment['prediction'] == 'Poor':
+        model_alert = AlertRow(
+            device_id=r.device_id, parameter='model', value=assessment['score'],
+            threshold=50, severity='CRITICAL',
+            message='Model predicts Poor water quality: treat as not drinkable pending laboratory confirmation.',
+            created_at=ts,
+        )
+        db.add(model_alert)
+        created.append(model_alert)
+    queued = queue_alert_emails(db, r.device_id, created)
     db.commit()
-    for a in created:db.refresh(a);log.warning('Alert generated id=%s device=%s parameter=%s',a.id,a.device_id,a.parameter)
-    if email_alert:db.refresh(email_alert)
-    return created,serialize(email_alert) if email_alert else None
-def send_model_alert_email(alert:dict[str,Any]):
-    if not all((settings.brevo_api_key,settings.brevo_sender_email)):
-        log.warning('Poor-quality alert email not sent: Brevo API settings are incomplete')
-        return
-    message={
-        'sender':{'name':settings.brevo_sender_name,'email':settings.brevo_sender_email},
-        'to':[{'email':settings.alert_email_to}],
-        'subject':f"Water quality alert: {alert['device_id']} predicted Poor",
-        'textContent':(
-            f"The water quality model predicted Poor for device {alert['device_id']}.\n\n"
-            f"Model score: {alert['value']:.1f}%\nReceived: {alert['created_at']}\n\n"
-            'Treat this reading as a warning and avoid drinking the water until it has been tested appropriately. '
-            'This experimental model is not a drinking-water safety certification.'
+    for alert in created:
+        log.warning('Alert generated id=%s device=%s parameter=%s', alert.id, alert.device_id, alert.parameter)
+    return created, [serialize(alert) for alert in queued], assessment
+
+
+def send_alert_email(alert: dict[str, Any]):
+    parameter = alert['parameter']
+    units = {'ph': 'pH', 'tds': 'ppm', 'turbidity': 'NTU', 'temperature': '°C'}
+    if parameter == 'model':
+        details = f"Model score: {alert['value']:.1f}%"
+    else:
+        unit = units[parameter]
+        details = f"Reading: {alert['value']:g} {unit}\nConfigured limit: {alert['threshold']:g} {unit}"
+    message = {
+        'sender': {'name': settings.brevo_sender_name, 'email': settings.brevo_sender_email},
+        'to': [{'email': settings.alert_email_to}],
+        'subject': f"Water quality alert #{alert['id']}: {alert['severity']} for {alert['device_id']}",
+        'textContent': (
+            f"{alert['message']}\n\nDevice: {alert['device_id']}\n"
+            f"{details}\nRecorded: {alert['created_at']}"
         ),
     }
     request=UrlRequest(
@@ -167,7 +209,7 @@ def send_model_alert_email(alert:dict[str,Any]):
         with Session() as db:
             row=db.get(AlertRow,int(alert['id']))
             if row:row.email_sent_at=datetime.now(timezone.utc);row.email_last_error=None;db.commit()
-        log.info('Brevo accepted poor-quality alert email recipient=%s alert_id=%s message_id=%s',settings.alert_email_to,alert['id'],provider_message_id)
+        log.info('Brevo accepted water quality alert email recipient=%s alert_id=%s message_id=%s',settings.alert_email_to,alert['id'],provider_message_id)
     except HTTPError as error:
         try:detail=error.read().decode('utf-8','replace')[:180]
         except Exception:detail='No response body'
@@ -175,7 +217,7 @@ def send_model_alert_email(alert:dict[str,Any]):
         with Session() as db:
             row=db.get(AlertRow,int(alert['id']))
             if row:row.email_last_error=hint[:255];db.commit()
-        log.error('Brevo rejected poor-quality alert email alert_id=%s http_status=%s detail=%s',alert.get('id'),error.code,detail)
+        log.error('Brevo rejected water quality alert email alert_id=%s http_status=%s detail=%s',alert.get('id'),error.code,detail)
     except URLError as error:
         reason=str(getattr(error,'reason',error))[:160]
         hint=f'Could not connect to Brevo HTTPS API: {reason}'
@@ -188,7 +230,7 @@ def send_model_alert_email(alert:dict[str,Any]):
         with Session() as db:
             row=db.get(AlertRow,int(alert['id']))
             if row:row.email_last_error=hint[:255];db.commit()
-        log.error('Unable to send poor-quality alert email alert_id=%s error_type=%s detail=%s',alert.get('id'),type(error).__name__,str(error)[:180])
+        log.error('Unable to send water quality alert email alert_id=%s error_type=%s detail=%s',alert.get('id'),type(error).__name__,str(error)[:180])
 @asynccontextmanager
 async def lifespan(app:FastAPI):
     Base.metadata.create_all(engine)
@@ -234,7 +276,7 @@ def dashboard():
     with Session() as db:
         r=db.scalars(select(ReadingRow).order_by(ReadingRow.created_at.desc()).limit(1)).first();device=db.get(DeviceRow,r.device_id if r else 'WQM-001');cutoff=datetime.now(timezone.utc)-timedelta(seconds=(device.sampling_interval*3 if device else 90))
         if device and device.last_seen.replace(tzinfo=timezone.utc)<cutoff:device.status='OFFLINE';db.commit()
-        t=thresholds(db);alerts=db.scalars(select(AlertRow).order_by(AlertRow.created_at.desc()).limit(5)).all()
+        t=thresholds(db);alerts=db.scalars(select(AlertRow).order_by(AlertRow.created_at.desc(),AlertRow.id.desc()).limit(5)).all()
         return {'reading':serialize(r) if r else None,'device':serialize(device) if device else None,'alerts':[serialize(a) for a in alerts],'thresholds':serialize(t),'system_status':device.status if device else 'OFFLINE','model_assessment':model_assessment(r)}
 @app.get('/api/readings')
 def list_readings(limit:int=Query(100,ge=1,le=1000),offset:int=Query(0,ge=0),device_id:str|None=None):
@@ -254,12 +296,12 @@ async def create_reading(payload:ReadingIn,background_tasks:BackgroundTasks):
             # Turbidity is temporarily fixed while its sensor is unavailable.
             # Keep accepting the ESP32 payload unchanged, but use the backend
             # configured default for storage, alerts, model scoring, and UI.
-            d.last_seen=ts;d.status='ONLINE';r=ReadingRow(device_id=payload.device_id,ph=payload.ph,tds=payload.tds,turbidity=settings.default_turbidity_ntu,temperature=payload.temperature,created_at=ts);db.add(r);db.commit();db.refresh(r);created,email_alert=eval_alerts(db,r,ts);out=serialize(r);dev=serialize(d)
-        await manager.publish({'type':'reading.created','reading':out,'device':dev,'model_assessment':model_assessment(r)})
-        if email_alert:background_tasks.add_task(send_model_alert_email,email_alert)
+            d.last_seen=ts;d.status='ONLINE';r=ReadingRow(device_id=payload.device_id,ph=payload.ph,tds=payload.tds,turbidity=settings.default_turbidity_ntu,temperature=payload.temperature,created_at=ts);db.add(r);db.flush();created,email_alerts,assessment=eval_alerts(db,r,ts);out=serialize(r);dev=serialize(d)
+        await manager.publish({'type':'reading.created','reading':out,'device':dev,'model_assessment':assessment})
+        for email_alert in email_alerts:
+            background_tasks.add_task(send_alert_email,email_alert)
         for a in created:
             alert=serialize(a);await manager.publish({'type':'alert.created','alert':alert})
-            if a.parameter=='model':background_tasks.add_task(send_model_alert_email,alert)
         return out
     except Exception as e:log.exception('Incoming reading error');raise HTTPException(500,'Unable to store sensor reading') from e
 @app.get('/api/readings/export.csv')
