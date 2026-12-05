@@ -7,7 +7,6 @@ export const api={
  dashboard:()=>request<DashboardSummary>('/api/dashboard'),
  readings:(q='')=>request<{items:Reading[];total:number}>(`/api/readings${q}`),
  alerts:()=>request<Alert[]>('/api/alerts'), devices:()=>request<Device[]>('/api/devices'),
- sendAlertEmail:(id:number)=>request<Alert>(`/api/alerts/${id}/send-email`,{method:'POST'}),
  thresholds:()=>request<Threshold>('/api/thresholds'),
  saveThresholds:(x:Threshold)=>request<Threshold>('/api/thresholds',{method:'PUT',body:JSON.stringify(x)}),
  acknowledge:(id:number)=>request<Alert>(`/api/alerts/${id}/acknowledge`,{method:'POST'}),
