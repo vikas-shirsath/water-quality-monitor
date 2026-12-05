@@ -2,14 +2,20 @@ from __future__ import annotations
 import base64, csv, hashlib, hmac, io, json, logging, os, time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+from email.policy import SMTP
+from email.utils import format_datetime
 from pathlib import Path
+from threading import local
 from typing import Any
-from urllib.error import HTTPError, URLError
-from urllib.request import Request as UrlRequest, urlopen
+from google.auth.exceptions import GoogleAuthError, RefreshError
+from google.auth.transport.requests import AuthorizedSession
+from google.oauth2.credentials import Credentials
+from requests.exceptions import RequestException
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import AliasChoices, BaseModel, Field, ConfigDict
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, create_engine, select, text
 from sqlalchemy.engine import make_url
@@ -25,9 +31,10 @@ class Settings(BaseSettings):
     auth_password: str = 'water123'
     auth_token_secret: str = 'local-demo-secret-change-me'
     alert_email_to: str = 'vikasshirsath04@gmail.com'
-    brevo_api_key: str = ''
-    brevo_sender_email: str = ''
-    brevo_sender_name: str = 'Hydroliq Water Monitor'
+    gmail_client_id: str = Field('', validation_alias=AliasChoices('GMAIL_CLIENT_ID', 'GOOGLE_CLIENT_ID'))
+    gmail_client_secret: str = Field('', validation_alias=AliasChoices('GMAIL_CLIENT_SECRET', 'GOOGLE_CLIENT_SECRET'))
+    gmail_refresh_token: str = Field('', validation_alias=AliasChoices('GMAIL_REFRESH_TOKEN', 'GOOGLE_REFRESH_TOKEN'))
+    gmail_sender_email: str = 'hydroliq47@gmail.com'
     default_turbidity_ntu: float = Field(default=2.8, ge=0, le=10000)
     model_config = SettingsConfigDict(env_file='.env', extra='ignore')
 settings=Settings()
@@ -117,14 +124,15 @@ def thresholds(db):
     return row
 def alert_email_configured():
     return all(value.strip() for value in (
-        settings.brevo_api_key, settings.brevo_sender_email, settings.alert_email_to,
+        settings.gmail_client_id, settings.gmail_client_secret, settings.gmail_refresh_token,
+        settings.gmail_sender_email, settings.alert_email_to,
     ))
 
 
 def queue_alert_emails(db, device_id, created):
     if not alert_email_configured():
         for alert in created:
-            alert.email_last_error = 'Configure BREVO_API_KEY, BREVO_SENDER_EMAIL, and ALERT_EMAIL_TO.'
+            alert.email_last_error = 'Check GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET, GMAIL_REFRESH_TOKEN, GMAIL_SENDER_EMAIL and ALERT_EMAIL_TO on the backend.'
         return []
 
     now = datetime.now(timezone.utc)
@@ -179,7 +187,24 @@ def eval_alerts(db,r,ts):
     return created, [serialize(alert) for alert in queued], assessment
 
 
-def send_alert_email(alert: dict[str, Any]):
+_gmail_worker = local()
+
+
+def gmail_session() -> AuthorizedSession:
+    # Each worker reuses its own connection and short-lived OAuth access token.
+    if not hasattr(_gmail_worker, 'session'):
+        credentials = Credentials(
+            token=None,
+            token_uri='https://oauth2.googleapis.com/token',
+            client_id=settings.gmail_client_id.strip(),
+            client_secret=settings.gmail_client_secret.strip(),
+            refresh_token=settings.gmail_refresh_token.strip(),
+        )
+        _gmail_worker.session = AuthorizedSession(credentials, refresh_timeout=20)
+    return _gmail_worker.session
+
+
+def gmail_message(alert: dict[str, Any]) -> str:
     parameter = alert['parameter']
     units = {'ph': 'pH', 'tds': 'ppm', 'turbidity': 'NTU', 'temperature': '°C'}
     if parameter == 'model':
@@ -187,50 +212,55 @@ def send_alert_email(alert: dict[str, Any]):
     else:
         unit = units[parameter]
         details = f"Reading: {alert['value']:g} {unit}\nConfigured limit: {alert['threshold']:g} {unit}"
-    message = {
-        'sender': {'name': settings.brevo_sender_name, 'email': settings.brevo_sender_email},
-        'to': [{'email': settings.alert_email_to}],
-        'subject': f"Water quality alert #{alert['id']}: {alert['severity']} for {alert['device_id']}",
-        'textContent': (
-            f"{alert['message']}\n\nDevice: {alert['device_id']}\n"
-            f"{details}\nRecorded: {alert['created_at']}"
-        ),
-    }
-    request=UrlRequest(
-        'https://api.brevo.com/v3/smtp/email',
-        data=json.dumps(message).encode('utf-8'),
-        headers={'accept':'application/json','api-key':settings.brevo_api_key,'content-type':'application/json'},
-        method='POST',
+    message = EmailMessage(policy=SMTP)
+    message['To'] = settings.alert_email_to.strip()
+    message['From'] = settings.gmail_sender_email.strip()
+    message['Date'] = format_datetime(datetime.now(timezone.utc))
+    device = ' '.join(alert['device_id'].splitlines())
+    message['Subject'] = f"Water quality alert #{alert['id']}: {alert['severity']} for {device}"
+    message.set_content(
+        f"{alert['message']}\n\nDevice: {alert['device_id']}\n"
+        f"{details}\nRecorded: {alert['created_at']}"
     )
+    return base64.urlsafe_b64encode(message.as_bytes()).decode('ascii')
+
+
+def send_alert_email(alert: dict[str, Any]):
+    failure = None
     try:
-        with urlopen(request,timeout=20) as response:
-            result=json.loads(response.read().decode('utf-8'))
-        provider_message_id=result.get('messageId','unknown') if isinstance(result,dict) else 'unknown'
-        with Session() as db:
-            row=db.get(AlertRow,int(alert['id']))
-            if row:row.email_sent_at=datetime.now(timezone.utc);row.email_last_error=None;db.commit()
-        log.info('Brevo accepted water quality alert email recipient=%s alert_id=%s message_id=%s',settings.alert_email_to,alert['id'],provider_message_id)
-    except HTTPError as error:
-        try:detail=error.read().decode('utf-8','replace')[:180]
-        except Exception:detail='No response body'
-        hint=f'Brevo API rejected the request (HTTP {error.code}): {detail}'
-        with Session() as db:
-            row=db.get(AlertRow,int(alert['id']))
-            if row:row.email_last_error=hint[:255];db.commit()
-        log.error('Brevo rejected water quality alert email alert_id=%s http_status=%s detail=%s',alert.get('id'),error.code,detail)
-    except URLError as error:
-        reason=str(getattr(error,'reason',error))[:160]
-        hint=f'Could not connect to Brevo HTTPS API: {reason}'
-        with Session() as db:
-            row=db.get(AlertRow,int(alert['id']))
-            if row:row.email_last_error=hint[:255];db.commit()
-        log.error('Unable to reach Brevo HTTPS API alert_id=%s reason=%s',alert.get('id'),reason)
-    except Exception as error:
-        hint=f'Email API request failed ({type(error).__name__}): {str(error)[:180]}'
-        with Session() as db:
-            row=db.get(AlertRow,int(alert['id']))
-            if row:row.email_last_error=hint[:255];db.commit()
-        log.error('Unable to send water quality alert email alert_id=%s error_type=%s detail=%s',alert.get('id'),type(error).__name__,str(error)[:180])
+        response = gmail_session().post(
+            'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+            json={'raw': gmail_message(alert)}, timeout=20,
+        )
+        if response.ok:
+            if not response.json().get('id'):
+                failure = 'Gmail returned no message ID.'
+        else:
+            failure = f'Gmail rejected the email (HTTP {response.status_code}).'
+            if 'application/json' in response.headers.get('Content-Type', ''):
+                detail = response.json().get('error', {}).get('message', '')
+                failure = f'{failure} {detail}'.strip()
+    except RefreshError as error:
+        details = next((arg for arg in error.args if isinstance(arg, dict)), {})
+        reason = details.get('error', 'authorization failed')
+        failure = f'Gmail OAuth token refresh failed ({reason}). Check the client and refresh token on Render.'
+    except (GoogleAuthError, RequestException, OSError) as error:
+        failure = f'Gmail HTTPS request failed ({type(error).__name__}).'
+    except (KeyError, ValueError, TypeError, AttributeError) as error:
+        failure = f'Invalid Gmail message or response ({type(error).__name__}).'
+
+    with Session.begin() as db:
+        row = db.get(AlertRow, alert['id'])
+        if row:
+            row.email_last_error = failure[:255] if failure else None
+            if not failure:
+                row.email_sent_at = datetime.now(timezone.utc)
+    if failure:
+        log.error('Gmail alert_id=%s error=%s', alert['id'], failure[:255])
+    else:
+        log.info('Gmail accepted alert_id=%s', alert['id'])
+
+
 @asynccontextmanager
 async def lifespan(app:FastAPI):
     Base.metadata.create_all(engine)
