@@ -225,7 +225,7 @@ def gmail_message(alert: dict[str, Any]) -> str:
     return base64.urlsafe_b64encode(message.as_bytes()).decode('ascii')
 
 
-def send_alert_email(alert: dict[str, Any]):
+def submit_to_gmail(alert: dict[str, Any]) -> str | None:
     failure = None
     try:
         response = gmail_session().post(
@@ -249,16 +249,28 @@ def send_alert_email(alert: dict[str, Any]):
     except (KeyError, ValueError, TypeError, AttributeError) as error:
         failure = f'Invalid Gmail message or response ({type(error).__name__}).'
 
+    return failure
+
+
+def send_alert_email(alert_id: int):
     with Session.begin() as db:
-        row = db.get(AlertRow, alert['id'])
-        if row:
-            row.email_last_error = failure[:255] if failure else None
-            if not failure:
-                row.email_sent_at = datetime.now(timezone.utc)
+        # Automatic and manual delivery share a lock for this alert.
+        row = db.get(AlertRow, alert_id, with_for_update=True)
+        if row is None:
+            return None
+        if row.email_sent_at is not None:
+            return serialize(row)
+        row.email_last_attempt_at = datetime.now(timezone.utc)
+        failure = submit_to_gmail(serialize(row))
+        row.email_last_error = failure[:255] if failure else None
+        if not failure:
+            row.email_sent_at = datetime.now(timezone.utc)
+        result = serialize(row)
     if failure:
-        log.error('Gmail alert_id=%s error=%s', alert['id'], failure[:255])
+        log.error('Gmail alert_id=%s error=%s', alert_id, failure[:255])
     else:
-        log.info('Gmail accepted alert_id=%s', alert['id'])
+        log.info('Gmail accepted alert_id=%s', alert_id)
+    return result
 
 
 @asynccontextmanager
@@ -329,7 +341,7 @@ async def create_reading(payload:ReadingIn,background_tasks:BackgroundTasks):
             d.last_seen=ts;d.status='ONLINE';r=ReadingRow(device_id=payload.device_id,ph=payload.ph,tds=payload.tds,turbidity=settings.default_turbidity_ntu,temperature=payload.temperature,created_at=ts);db.add(r);db.flush();created,email_alerts,assessment=eval_alerts(db,r,ts);out=serialize(r);dev=serialize(d)
         await manager.publish({'type':'reading.created','reading':out,'device':dev,'model_assessment':assessment})
         for email_alert in email_alerts:
-            background_tasks.add_task(send_alert_email,email_alert)
+            background_tasks.add_task(send_alert_email,email_alert['id'])
         for a in created:
             alert=serialize(a);await manager.publish({'type':'alert.created','alert':alert})
         return out
@@ -342,6 +354,18 @@ def export_csv():
 @app.get('/api/alerts')
 def list_alerts():
     with Session() as db:return [serialize(a) for a in db.scalars(select(AlertRow).order_by(AlertRow.created_at.desc())).all()]
+
+
+@app.post('/api/alerts/{alert_id}/send-email')
+def send_existing_alert(alert_id: int):
+    if not alert_email_configured():
+        raise HTTPException(503, 'Gmail settings are incomplete on the backend.')
+    alert = send_alert_email(alert_id)
+    if alert is None:
+        raise HTTPException(404, 'Alert not found')
+    return alert
+
+
 def mutate_alert(alert_id:int,action:str):
     with Session() as db:
         a=db.get(AlertRow,alert_id)
